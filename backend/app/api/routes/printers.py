@@ -2581,6 +2581,16 @@ async def clear_plate(
 
     printer_manager.set_awaiting_plate_clear(printer_id, False)
 
+    # The plate is collected, so the "print finished" messages announcing it are
+    # stale. Failing to tidy the chat must not fail the acknowledgment itself —
+    # the scheduler is waiting on this response to start the next job.
+    try:
+        from backend.app.services.notification_service import notification_service
+
+        await notification_service.delete_printer_messages(db, printer_id)
+    except Exception:
+        logger.exception("Failed to remove Telegram messages after plate clear on printer %s", printer_id)
+
     return {"success": True, "message": "Plate cleared, next print will start shortly"}
 
 

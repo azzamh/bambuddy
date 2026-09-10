@@ -15,10 +15,19 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.models.notification import NotificationDigestQueue, NotificationLog, NotificationProvider
+from backend.app.models.notification import (
+    NotificationDigestQueue,
+    NotificationLog,
+    NotificationProvider,
+    SentTelegramMessage,
+)
 from backend.app.models.notification_template import NotificationTemplate
 
 logger = logging.getLogger(__name__)
+
+# Events announcing that a job is finished and its plate needs collecting. Their
+# Telegram messages are tracked so the plate-clear acknowledgment can delete them.
+DELETABLE_ON_PLATE_CLEAR = frozenset({"print_complete", "print_failed", "print_stopped"})
 
 
 class NotificationService:
@@ -329,8 +338,18 @@ class NotificationService:
                 seen.append(chat_id)
         return seen
 
-    async def _send_telegram(self, config: dict, message: str, image_data: bytes | None = None) -> tuple[bool, str]:
-        """Send notification via Telegram bot, to every configured chat."""
+    async def _send_telegram(
+        self,
+        config: dict,
+        message: str,
+        image_data: bytes | None = None,
+        sent: list[tuple[str, int]] | None = None,
+    ) -> tuple[bool, str]:
+        """Send notification via Telegram bot, to every configured chat.
+
+        When ``sent`` is given, each delivered (chat_id, message_id) pair is
+        appended to it so the caller can take the message down again later.
+        """
         bot_token = config.get("bot_token", "").strip()
         chat_ids = self._parse_chat_ids(config.get("chat_id", ""))
 
@@ -368,6 +387,9 @@ class NotificationService:
             if response.status_code == 200:
                 result = response.json()
                 if result.get("ok"):
+                    message_id = (result.get("result") or {}).get("message_id")
+                    if sent is not None and message_id is not None:
+                        sent.append((chat_id, int(message_id)))
                     return None
                 return str(result.get("description", "Unknown error"))
             return f"HTTP {response.status_code}: {response.text[:200]}"
@@ -643,6 +665,7 @@ class NotificationService:
         image_data: bytes | None = None,
         event_type: str | None = None,
         variables: dict | None = None,
+        sent_telegram: list[tuple[str, int]] | None = None,
     ) -> tuple[bool, str]:
         """Send notification to a specific provider."""
         # Check quiet hours
@@ -660,7 +683,9 @@ class NotificationService:
             elif provider.provider_type == "pushover":
                 return await self._send_pushover(config, title, message, image_data=image_data)
             elif provider.provider_type == "telegram":
-                return await self._send_telegram(config, f"*{title}*\n{message}", image_data=image_data)
+                return await self._send_telegram(
+                    config, f"*{title}*\n{message}", image_data=image_data, sent=sent_telegram
+                )
             elif provider.provider_type == "email":
                 return await self._send_email(config, title, message)
             elif provider.provider_type == "discord":
@@ -676,6 +701,84 @@ class NotificationService:
         except Exception as e:
             logger.exception("Error sending notification via %s", provider.provider_type)
             return False, str(e)
+
+    async def _remember_telegram_messages(
+        self,
+        db: AsyncSession,
+        provider_id: int,
+        printer_id: int | None,
+        event_type: str,
+        sent: list[tuple[str, int]],
+    ) -> None:
+        """Record delivered messages so plate-clear can take them down again."""
+        try:
+            for chat_id, message_id in sent:
+                db.add(
+                    SentTelegramMessage(
+                        provider_id=provider_id,
+                        printer_id=printer_id,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        event_type=event_type,
+                    )
+                )
+            await db.commit()
+        except Exception:
+            # Losing the id only costs a message left in the chat; it must never
+            # turn a delivered notification into a failed one.
+            logger.exception("Failed to record Telegram message ids for printer %s", printer_id)
+            await db.rollback()
+
+    async def delete_printer_messages(self, db: AsyncSession, printer_id: int) -> int:
+        """Remove this printer's outstanding print-finished messages from Telegram.
+
+        Called when the plate is acknowledged as cleared: the prints those
+        messages announced have been collected, so the chat should be left
+        showing only what is still waiting.
+
+        Returns the number of messages Telegram accepted a delete for. Rows are
+        dropped either way — a message Telegram refuses to delete (it is past
+        the 48 hour limit, or was removed by hand) will never be deletable, so
+        retrying it forever would just log the same error on every clear.
+        """
+        result = await db.execute(
+            select(SentTelegramMessage, NotificationProvider)
+            .join(NotificationProvider, SentTelegramMessage.provider_id == NotificationProvider.id)
+            .where(SentTelegramMessage.printer_id == printer_id)
+        )
+        rows = result.all()
+        if not rows:
+            return 0
+
+        client = await self._get_client()
+        deleted = 0
+
+        for sent, provider in rows:
+            try:
+                config = json.loads(provider.config) if isinstance(provider.config, str) else provider.config
+                bot_token = (config or {}).get("bot_token", "").strip()
+                if bot_token:
+                    response = await client.post(
+                        f"https://api.telegram.org/bot{bot_token}/deleteMessage",
+                        json={"chat_id": sent.chat_id, "message_id": sent.message_id},
+                    )
+                    if response.status_code == 200 and response.json().get("ok"):
+                        deleted += 1
+                    else:
+                        # Most often "message can't be deleted" once past 48h
+                        logger.info(
+                            "Telegram declined to delete message %s in %s: %s",
+                            sent.message_id,
+                            sent.chat_id,
+                            response.text[:200],
+                        )
+            except Exception:
+                logger.exception("Error deleting Telegram message %s", sent.message_id)
+            await db.delete(sent)
+
+        await db.commit()
+        logger.info("Plate cleared on printer %s: deleted %s of %s Telegram messages", printer_id, deleted, len(rows))
+        return deleted
 
     async def _update_provider_status(
         self, db: AsyncSession, provider_id: int, success: bool, error: str | None = None
@@ -762,10 +865,29 @@ class NotificationService:
         """
         for provider in providers:
             try:
+                # Only the "job is off the printer" events are worth taking down
+                # later; a start or error message is not about an uncollected plate.
+                track_for_plate_clear = (
+                    provider.provider_type == "telegram"
+                    and printer_id is not None
+                    and event_type in DELETABLE_ON_PLATE_CLEAR
+                )
+                sent_telegram: list[tuple[str, int]] | None = [] if track_for_plate_clear else None
+
                 # Always send notification immediately
                 success, error = await self._send_to_provider(
-                    provider, title, message, db, image_data=image_data, event_type=event_type, variables=variables
+                    provider,
+                    title,
+                    message,
+                    db,
+                    image_data=image_data,
+                    event_type=event_type,
+                    variables=variables,
+                    sent_telegram=sent_telegram,
                 )
+
+                if sent_telegram:
+                    await self._remember_telegram_messages(db, provider.id, printer_id, event_type, sent_telegram)
 
                 # Also queue for digest if enabled (digest is a summary, not a queue)
                 if provider.daily_digest_enabled and provider.daily_digest_time:

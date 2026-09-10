@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import relationship
 
 from backend.app.core.database import Base
@@ -126,3 +126,28 @@ class NotificationProvider(Base):
     printer = relationship("Printer", back_populates="notification_providers")
     logs = relationship("NotificationLog", back_populates="provider", cascade="all, delete-orphan")
     digest_queue = relationship("NotificationDigestQueue", back_populates="provider", cascade="all, delete-orphan")
+
+
+class SentTelegramMessage(Base):
+    """A Telegram message still standing in a chat, so it can be removed later.
+
+    Print-finished notifications pile up in the chat until somebody clears the
+    plate. Keeping the chat's message id lets the plate-clear acknowledgment
+    take them back down, leaving only the prints still waiting to be collected.
+
+    A row exists only while its message is still expected to be in the chat: it
+    is removed once deletion has been attempted, whether or not Telegram
+    accepted it. Telegram refuses to delete anything a bot sent more than 48
+    hours ago, so rows older than that are pruned rather than retried forever.
+    """
+
+    __tablename__ = "sent_telegram_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    provider_id = Column(Integer, ForeignKey("notification_providers.id", ondelete="CASCADE"), nullable=False)
+    printer_id = Column(Integer, ForeignKey("printers.id", ondelete="CASCADE"), nullable=True, index=True)
+    # Channels and groups use ids far outside int32, and can also be "@name"
+    chat_id = Column(String(64), nullable=False)
+    message_id = Column(BigInteger, nullable=False)
+    event_type = Column(String(50), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
