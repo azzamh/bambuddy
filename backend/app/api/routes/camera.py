@@ -70,6 +70,13 @@ _disconnect_events: dict[str, asyncio.Event] = {}
 # Track last frame time per stream_id (not just per printer_id) for stale detection
 _stream_last_frame_times: dict[str, float] = {}
 
+# How long to wait for the first chamber frame after a connection is accepted.
+# A printer that is going to stream starts within a second, so a long wait here
+# only delays telling the user that the camera is not serving.
+FIRST_FRAME_TIMEOUT = 10.0
+# Gap tolerated between frames once the stream is running.
+FRAME_TIMEOUT = 30.0
+
 
 def get_buffered_frame(printer_id: int) -> bytes | None:
     """Get the last buffered frame for a printer from an active stream.
@@ -126,6 +133,7 @@ async def generate_chamber_mjpeg_stream(
     try:
         frame_interval = 1.0 / fps if fps > 0 else 0.2
         last_frame_time = 0.0
+        received_any_frame = False
 
         while True:
             # Check if client disconnected
@@ -133,11 +141,38 @@ async def generate_chamber_mjpeg_stream(
                 logger.info("Client disconnected, stopping chamber stream %s", stream_id)
                 break
 
-            # Read next frame
-            frame = await read_next_chamber_frame(reader, timeout=30.0)
+            # A printer with its camera on starts sending immediately, so waiting
+            # the full mid-stream timeout for the very first frame only delays
+            # the diagnosis. Once frames are flowing, a longer gap is normal.
+            read_timeout = FIRST_FRAME_TIMEOUT if not received_any_frame else FRAME_TIMEOUT
+            frame = await read_next_chamber_frame(reader, timeout=read_timeout)
             if frame is None:
-                logger.warning("Chamber image stream ended for %s", stream_id)
+                if not received_any_frame:
+                    # The socket was accepted and authenticated but the printer
+                    # never sent a byte. That is a printer-side condition, not a
+                    # network one — name the usual causes so this is not just a
+                    # spinner that retries forever.
+                    logger.warning(
+                        "Chamber image: %s accepted the camera connection but sent no video within %.0fs. "
+                        "Usual causes: live view is off in the printer's settings, another client "
+                        "(Bambu Handy/Studio or a second viewer) already holds the single camera slot, "
+                        "or the printer's camera server needs a reboot. (stream_id=%s)",
+                        ip_address,
+                        FIRST_FRAME_TIMEOUT,
+                        stream_id,
+                    )
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: text/plain\r\n\r\n"
+                        b"Error: The printer accepted the camera connection but sent no video. "
+                        b"Check that live view is enabled on the printer, that no other app is "
+                        b"viewing its camera, and reboot the printer if it stays silent.\r\n"
+                    )
+                else:
+                    logger.warning("Chamber image stream ended for %s", stream_id)
                 break
+
+            received_any_frame = True
 
             # Save frame to buffer for photo capture and track timestamp
             if printer_id is not None:
@@ -147,7 +182,9 @@ async def generate_chamber_mjpeg_stream(
                 _last_frame_times[printer_id] = time.time()
 
             # Rate limiting - skip frames if needed to maintain target FPS
-            current_time = asyncio.get_event_loop().time()
+            # get_event_loop() is deprecated inside a coroutine and can install a
+            # fresh loop as a side effect; the running loop is what we are on.
+            current_time = asyncio.get_running_loop().time()
             if current_time - last_frame_time < frame_interval:
                 continue
             last_frame_time = current_time
