@@ -207,7 +207,7 @@ export function AddNotificationModal({ provider, onClose }: AddNotificationModal
       case 'telegram':
         return [
           { key: 'bot_token', label: 'Bot Token', placeholder: 'Bot token from @BotFather', type: 'password', required: true },
-          { key: 'chat_id', label: 'Chat ID', placeholder: 'Your chat or group ID', type: 'text', required: true },
+          { key: 'chat_id', label: 'Chat IDs', placeholder: '123456789, -1009876543 (one per subscriber)', type: 'text', required: true, help: 'Separate several chat or group IDs with commas to notify everyone from one provider.' },
         ];
       case 'email':
         return [
@@ -359,6 +359,10 @@ export function AddNotificationModal({ provider, onClose }: AddNotificationModal
                     placeholder={field.placeholder}
                     className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
                   />
+                )}
+                {/* Same optional-key idiom as showIf: only some providers set it */}
+                {'help' in field && (field as { help?: string }).help && (
+                  <p className="mt-1 text-xs text-bambu-gray">{(field as { help?: string }).help}</p>
                 )}
               </div>
             ))}

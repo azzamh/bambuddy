@@ -313,12 +313,28 @@ class NotificationService:
             except Exception:
                 return False, f"HTTP {response.status_code}: {response.text[:200]}"
 
-    async def _send_telegram(self, config: dict, message: str, image_data: bytes | None = None) -> tuple[bool, str]:
-        """Send notification via Telegram bot."""
-        bot_token = config.get("bot_token", "").strip()
-        chat_id = config.get("chat_id", "").strip()
+    @staticmethod
+    def _parse_chat_ids(raw: str) -> list[str]:
+        """Split the configured chat IDs into a list.
 
-        if not bot_token or not chat_id:
+        A farm usually wants the whole team notified, so one provider accepts
+        several recipients separated by commas, semicolons, spaces or newlines
+        rather than forcing a duplicate provider (and a duplicate bot token) per
+        person. Duplicates are dropped so a repeated ID is not messaged twice.
+        """
+        seen: list[str] = []
+        for chunk in re.split(r"[,;\s]+", raw or ""):
+            chat_id = chunk.strip()
+            if chat_id and chat_id not in seen:
+                seen.append(chat_id)
+        return seen
+
+    async def _send_telegram(self, config: dict, message: str, image_data: bytes | None = None) -> tuple[bool, str]:
+        """Send notification via Telegram bot, to every configured chat."""
+        bot_token = config.get("bot_token", "").strip()
+        chat_ids = self._parse_chat_ids(config.get("chat_id", ""))
+
+        if not bot_token or not chat_ids:
             return False, "Bot token and chat ID are required"
 
         # Escape underscores in the message body so Telegram Markdown
@@ -332,31 +348,50 @@ class NotificationService:
 
         client = await self._get_client()
 
-        if image_data:
-            # Use sendPhoto to attach the thumbnail with the caption
-            url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
-            response = await client.post(
-                url,
-                data={"chat_id": chat_id, "caption": message, "parse_mode": "Markdown"},
-                files={"photo": ("photo.jpg", image_data, "image/jpeg")},
-            )
-        else:
-            url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-            data = {
-                "chat_id": chat_id,
-                "text": message,
-                "parse_mode": "Markdown",
-            }
-            response = await client.post(url, json=data)
-
-        if response.status_code == 200:
-            result = response.json()
-            if result.get("ok"):
-                return True, "Message sent successfully"
+        async def send_to(chat_id: str) -> str | None:
+            """Deliver to one chat. Returns None on success, else the reason."""
+            if image_data:
+                # Use sendPhoto to attach the thumbnail with the caption
+                url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
+                response = await client.post(
+                    url,
+                    data={"chat_id": chat_id, "caption": message, "parse_mode": "Markdown"},
+                    files={"photo": ("photo.jpg", image_data, "image/jpeg")},
+                )
             else:
-                return False, f"Telegram error: {result.get('description', 'Unknown error')}"
-        else:
-            return False, f"HTTP {response.status_code}: {response.text[:200]}"
+                url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+                response = await client.post(
+                    url,
+                    json={"chat_id": chat_id, "text": message, "parse_mode": "Markdown"},
+                )
+
+            if response.status_code == 200:
+                result = response.json()
+                if result.get("ok"):
+                    return None
+                return str(result.get("description", "Unknown error"))
+            return f"HTTP {response.status_code}: {response.text[:200]}"
+
+        if len(chat_ids) == 1:
+            reason = await send_to(chat_ids[0])
+            return (True, "Message sent successfully") if reason is None else (False, f"Telegram error: {reason}")
+
+        # One bad recipient must not stop the others, so failures are collected
+        # rather than raised, and named in the result so the notification log
+        # shows which subscriber missed out instead of a bare "failed".
+        failures: list[str] = []
+        for chat_id in chat_ids:
+            try:
+                reason = await send_to(chat_id)
+            except Exception as e:  # noqa: BLE001 - one chat failing is not fatal
+                reason = str(e)
+            if reason is not None:
+                failures.append(f"{chat_id}: {reason}")
+
+        delivered = len(chat_ids) - len(failures)
+        if not failures:
+            return True, f"Message sent to {delivered} chats"
+        return False, f"Sent to {delivered} of {len(chat_ids)} chats. Failed — {'; '.join(failures)}"
 
     async def _send_email(self, config: dict, subject: str, body: str) -> tuple[bool, str]:
         """Send notification via email (SMTP)."""
