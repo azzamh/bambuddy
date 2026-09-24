@@ -410,6 +410,8 @@ class BambuMQTTClient:
         self._dev_mode_probe_time: float = 0.0  # monotonic timestamp when probe was sent
         self._dev_mode_probe_failures: int = 0  # consecutive unanswered probes
         self._connect_time: float = 0.0  # monotonic timestamp of last _on_connect
+        self._connect_wall_time: float = 0.0  # wall-clock twin, compared with _last_message_time
+        self._first_pushall_retried: bool = False
 
         # Set when check_staleness() force-closes the socket to trigger reconnect.
         # Prevents _on_disconnect from redundantly broadcasting state (already done).
@@ -435,10 +437,25 @@ class BambuMQTTClient:
     # Maximum time (seconds) without a message before considering connection stale
     STALE_TIMEOUT = 60.0
 
+    # Seconds of silence after CONNACK before re-sending pushall once.
+    # A1/P1 brokers sometimes accept the connection but drop the first
+    # pushall, leaving the card "Connected" with no AMS/temps at all.
+    FIRST_MESSAGE_PUSHALL_RETRY = 10.0
+
+    def _seconds_since_connect_without_message(self) -> float | None:
+        """Seconds since CONNACK if no message has arrived on this connection."""
+        if self._connect_time == 0 or self._last_message_time >= self._connect_wall_time:
+            return None
+        return time.monotonic() - self._connect_time
+
     def is_stale(self) -> bool:
         """Check if the connection is stale (no messages for too long)."""
         if self._last_message_time == 0:
-            return False  # Never received a message yet
+            # Never received a message — stale only if CONNACK was long ago.
+            # Without this, a broker that never publishes keeps the printer
+            # "Connected" with empty state forever.
+            silent_for = self._seconds_since_connect_without_message()
+            return silent_for is not None and silent_for > self.STALE_TIMEOUT
         time_since_last = time.time() - self._last_message_time
         return time_since_last > self.STALE_TIMEOUT
 
@@ -449,6 +466,16 @@ class BambuMQTTClient:
 
     def check_staleness(self) -> bool:
         """Check staleness and update connected state if stale. Returns True if connected."""
+        if self.state.connected and not self._first_pushall_retried:
+            silent_for = self._seconds_since_connect_without_message()
+            if silent_for is not None and silent_for > self.FIRST_MESSAGE_PUSHALL_RETRY:
+                self._first_pushall_retried = True
+                logger.warning(
+                    "[%s] No message %.0fs after connect, re-sending pushall",
+                    self.serial_number,
+                    silent_for,
+                )
+                self._request_push_all()
         if self.state.connected and self.is_stale():
             # Don't force-close again if we already did recently — give paho
             # time to reconnect and the printer time to send its first message.
@@ -579,6 +606,8 @@ class BambuMQTTClient:
             self._dev_mode_probe_time = 0.0
             self._dev_mode_probe_failures = 0
             self._connect_time = time.monotonic()
+            self._connect_wall_time = time.time()
+            self._first_pushall_retried = False
             self._last_ams_cmd_time = 0.0
             self._ams_cmd_unanswered = 0
             client.subscribe(self.topic_subscribe)

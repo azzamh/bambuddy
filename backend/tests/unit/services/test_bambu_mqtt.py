@@ -3832,6 +3832,42 @@ class TestStaleReconnect:
         assert mqtt_client.state.connected is True
         assert mqtt_client._stale_reconnecting is False
 
+    def test_connected_but_never_messaged_resends_pushall_then_goes_stale(self, mqtt_client):
+        """CONNACK with no message ever: retry pushall once at 10s, reconnect after 60s."""
+        import time
+
+        published = []
+        mqtt_client._client = type(
+            "MockClient",
+            (),
+            {"publish": lambda self, topic, payload, qos=0: published.append(payload)},
+        )()
+        mqtt_client.state.connected = True
+        mqtt_client._last_message_time = 0.0
+        mqtt_client._connect_wall_time = time.time() - 15
+        mqtt_client._connect_time = time.monotonic() - 15
+
+        assert mqtt_client.check_staleness() is True
+        assert mqtt_client.check_staleness() is True
+        assert sum("pushall" in p for p in published) == 1  # retried once only
+
+        mqtt_client._connect_time = time.monotonic() - 90
+        mqtt_client._client = None  # skip the real socket reset
+        assert mqtt_client.check_staleness() is False
+        assert mqtt_client._stale_reconnecting is True
+
+    def test_first_message_disables_silent_connect_staleness(self, mqtt_client):
+        """Once a message arrives after connect, the never-messaged path is off."""
+        import time
+
+        mqtt_client.state.connected = True
+        mqtt_client._connect_wall_time = time.time() - 90
+        mqtt_client._connect_time = time.monotonic() - 90
+        mqtt_client._last_message_time = time.time() - 5
+
+        assert mqtt_client.check_staleness() is True
+        assert mqtt_client._first_pushall_retried is False
+
     def test_on_disconnect_skipped_during_stale_reconnect(self, mqtt_client):
         """_on_disconnect should not broadcast state when _stale_reconnecting is set."""
         state_changes = []
