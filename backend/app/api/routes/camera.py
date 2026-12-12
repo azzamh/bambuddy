@@ -33,6 +33,7 @@ from backend.app.services.camera import (
 )
 from backend.app.services.camera_fanout import (
     MjpegBroadcaster,
+    active_broadcaster_keys,
     get_or_create_broadcaster,
     iter_subscriber,
     shutdown_broadcaster,
@@ -76,6 +77,33 @@ _stream_last_frame_times: dict[str, float] = {}
 FIRST_FRAME_TIMEOUT = 10.0
 # Gap tolerated between frames once the stream is running.
 FRAME_TIMEOUT = 30.0
+
+
+# Snapshots taken while a live view is open reuse its frames: Bambu cameras serve one
+# client at a time, so a second connection would only time out (and may stall the view).
+SNAPSHOT_FRESH_FRAME_AGE = 5.0
+SNAPSHOT_WAIT_FOR_LIVE_VIEW = 12.0
+
+
+def _fresh_buffered_frame(printer_id: int, max_age: float = SNAPSHOT_FRESH_FRAME_AGE) -> bytes | None:
+    """The live view's last frame for this printer if it is at most ``max_age`` seconds old."""
+    import time
+
+    frame = _last_frames.get(printer_id)
+    seen = _last_frame_times.get(printer_id)
+    if frame and seen is not None and time.time() - seen <= max_age:
+        return frame
+    return None
+
+
+def _has_active_live_view(printer_id: int) -> bool:
+    """True while a printer-camera live view (chamber image, RTSP or fan-out) is connected."""
+    prefix = f"{printer_id}-"
+    if any(sid.startswith(prefix) for sid in _active_chamber_streams):
+        return True
+    if any(sid.startswith(prefix) and proc.returncode is None for sid, proc in _active_streams.items()):
+        return True
+    return f"printer-{printer_id}" in active_broadcaster_keys()
 
 
 def get_buffered_frame(printer_id: int) -> bytes | None:
@@ -849,6 +877,31 @@ async def camera_snapshot(
             },
         )
 
+    # A live view is open: take its frame instead of opening a competing connection.
+    frame = _fresh_buffered_frame(printer_id)
+    if frame is None and _has_active_live_view(printer_id):
+        deadline = asyncio.get_running_loop().time() + SNAPSHOT_WAIT_FOR_LIVE_VIEW
+        while frame is None and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.25)
+            frame = _fresh_buffered_frame(printer_id)
+        if frame is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Camera is busy with an open live view that is not receiving video from the printer. "
+                    "Check that live view is enabled on the printer and that Bambu Handy/Studio is not connected to it."
+                ),
+            )
+    if frame is not None:
+        return Response(
+            content=frame,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Content-Disposition": f'inline; filename="snapshot_{printer_id}.jpg"',
+            },
+        )
+
     # Create temporary file for the snapshot (0600 so only the app user can read it)
     fd, tmp_name = tempfile.mkstemp(suffix=".jpg")
     os.close(fd)
@@ -867,7 +920,10 @@ async def camera_snapshot(
         if not success:
             raise HTTPException(
                 status_code=503,
-                detail="Failed to capture camera frame. Ensure printer is on and camera is enabled.",
+                detail=(
+                    "Failed to capture camera frame. Ensure the printer is on, live view is enabled on it, "
+                    "and no other client (Bambu Handy/Studio) is using the camera."
+                ),
             )
 
         # Read and return the image

@@ -241,6 +241,70 @@ class TestCameraAPI:
 
     @pytest.mark.asyncio
     @pytest.mark.integration
+    async def test_camera_snapshot_reuses_live_view_frame(self, async_client: AsyncClient, printer_factory):
+        """A fresh frame from an open live view is returned without opening a second camera connection."""
+        import time
+
+        from backend.app.api.routes import camera
+
+        printer = await printer_factory()
+        fake_jpeg = b"\xff\xd8\xff\xe0live-view-frame\xff\xd9"
+        camera._last_frames[printer.id] = fake_jpeg
+        camera._last_frame_times[printer.id] = time.time()
+        try:
+            with patch("backend.app.api.routes.camera.capture_camera_frame", new_callable=AsyncMock) as mock_capture:
+                response = await async_client.get(f"/api/v1/printers/{printer.id}/camera/snapshot")
+            assert response.status_code == 200
+            assert response.content == fake_jpeg
+            mock_capture.assert_not_called()
+        finally:
+            camera._last_frames.pop(printer.id, None)
+            camera._last_frame_times.pop(printer.id, None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_camera_snapshot_live_view_without_video(self, async_client: AsyncClient, printer_factory):
+        """An open live view that receives no video makes the snapshot fail fast instead of competing for the camera."""
+        from backend.app.api.routes import camera
+
+        printer = await printer_factory()
+        stream_id = f"{printer.id}-fanout"
+        camera._active_chamber_streams[stream_id] = (MagicMock(), MagicMock())
+        try:
+            with (
+                patch.object(camera, "SNAPSHOT_WAIT_FOR_LIVE_VIEW", 0.3),
+                patch("backend.app.api.routes.camera.capture_camera_frame", new_callable=AsyncMock) as mock_capture,
+            ):
+                response = await async_client.get(f"/api/v1/printers/{printer.id}/camera/snapshot")
+            assert response.status_code == 503
+            assert "live view" in response.json()["detail"]
+            mock_capture.assert_not_called()
+        finally:
+            camera._active_chamber_streams.pop(stream_id, None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_camera_snapshot_stale_frame_captures_fresh(self, async_client: AsyncClient, printer_factory):
+        """A stale buffered frame with no live view open is ignored: a fresh capture is taken."""
+        import time
+
+        from backend.app.api.routes import camera
+
+        printer = await printer_factory()
+        camera._last_frames[printer.id] = b"\xff\xd8old\xff\xd9"
+        camera._last_frame_times[printer.id] = time.time() - 60
+        try:
+            with patch("backend.app.api.routes.camera.capture_camera_frame", new_callable=AsyncMock) as mock_capture:
+                mock_capture.return_value = False
+                response = await async_client.get(f"/api/v1/printers/{printer.id}/camera/snapshot")
+            assert response.status_code == 503
+            mock_capture.assert_called_once()
+        finally:
+            camera._last_frames.pop(printer.id, None)
+            camera._last_frame_times.pop(printer.id, None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
     async def test_camera_snapshot_external_camera_success(self, async_client: AsyncClient, printer_factory):
         """Verify snapshot uses external camera when configured."""
         printer = await printer_factory(
