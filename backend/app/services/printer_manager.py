@@ -605,7 +605,13 @@ class PrinterManager:
                 "model": client.state.raw_data.get("device_model"),
             }
         finally:
-            client.disconnect()
+            # disconnect() joins paho's network thread. Done on the event loop it
+            # froze the whole server when that thread hung (a test against a
+            # printer already connected here, 2026-12-16): keep it off the loop.
+            try:
+                await asyncio.wait_for(asyncio.to_thread(client.disconnect, 2), timeout=10)
+            except Exception as e:  # noqa: BLE001 - a stuck test client must never take the server down
+                logger.warning("Test connection to %s: disconnect did not finish (%s)", ip_address, e)
 
         return result
 

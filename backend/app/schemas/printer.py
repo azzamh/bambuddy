@@ -37,6 +37,8 @@ class PlateDetectionROI(BaseModel):
 
 class PrinterUpdate(BaseModel):
     name: str | None = None
+    # A replaced mainboard / swapped printer keeps its Bambuddy history under a new serial.
+    serial_number: str | None = Field(default=None, min_length=1, max_length=50)
     ip_address: str | None = Field(
         default=None,
         max_length=253,
