@@ -907,6 +907,14 @@ class BambuMQTTClient:
                 else:
                     if isinstance(vt_tray, dict):
                         vt_tray = [vt_tray]
+                    # A partial update carries only the changed fields (e.g. colour and max temp
+                    # after ams_filament_setting): merge it into the stored slot with the same id
+                    # instead of dropping tray_type / tray_info_idx / nozzle_temp_min.
+                    if isinstance(existing, list) and isinstance(vt_tray, list):
+                        known = {str(e.get("id")): e for e in existing if isinstance(e, dict)}
+                        vt_tray = [
+                            {**known.get(str(v.get("id")), {}), **v} if isinstance(v, dict) else v for v in vt_tray
+                        ]
                     self.state.raw_data["vt_tray"] = vt_tray
 
             # Parse ams_status directly from print data (NOT from print.ams)
