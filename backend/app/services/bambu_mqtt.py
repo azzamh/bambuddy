@@ -4623,7 +4623,7 @@ class BambuMQTTClient:
             else:
                 # Single external slot (X1C, P1S, A1): always ams_id=255
                 mqtt_ams_id = 255
-            mqtt_tray_id = 0
+            mqtt_tray_id = 0 if len(vt_tray) > 1 else 254  # single external spool: tray_id 254 (A1 ignores 0)
             slot_id = 0
         elif ams_id <= 3:
             mqtt_ams_id = ams_id
