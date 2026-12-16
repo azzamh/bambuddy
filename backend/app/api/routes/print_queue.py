@@ -910,7 +910,12 @@ async def cancel_queue_item(
     """Cancel a pending queue item."""
     user, can_modify_all = auth_result
 
-    result = await db.execute(select(PrintQueueItem).where(PrintQueueItem.id == item_id))
+    # Lock the row and read it after any transaction holding it ends: the
+    # scheduler keeps the item locked while it uploads the file (minutes on a
+    # slow printer) and then sets it to "printing". Read without the lock, a
+    # cancel sent meanwhile saw "pending", waited, and then overwrote
+    # "printing" with "cancelled" while the printer printed on.
+    result = await db.execute(select(PrintQueueItem).where(PrintQueueItem.id == item_id).with_for_update())
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(404, "Queue item not found")
