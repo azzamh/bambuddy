@@ -859,6 +859,38 @@ async def download_file_try_paths_async(
     return await loop.run_in_executor(None, _download)
 
 
+# The slowest link an upload is still waited for. A file gets at least as long
+# as it needs at this rate (plus some slack), however small `timeout` is: a
+# 61 MB 3MF to an A1 on weak WiFi (~50 KB/s) needs ~20 minutes, and a fixed
+# 10-minute cut-off failed every attempt of it.
+UPLOAD_MIN_RATE_BPS = 40 * 1024
+UPLOAD_TIMEOUT_SLACK_S = 120.0
+UPLOAD_MAX_TIMEOUT_S = 45 * 60.0
+
+
+class FTPUploadTimeoutError(Exception):
+    """An upload ran out of time while still sending: the link is too slow for the file.
+
+    Raised by ``upload_file_async`` only when asked to (``raise_on_timeout``);
+    ``with_ftp_retry`` asks, and does not retry it: another attempt would take
+    just as long, and the print queue waits behind it.
+    """
+
+
+class _UploadAborted(Exception):
+    """Internal: the async side gave up on an upload, so its worker thread stops."""
+
+
+def upload_timeout_for(local_path: Path, timeout: float) -> float:
+    """The time an upload of ``local_path`` is given: ``timeout``, or longer for a large file."""
+    try:
+        size = local_path.stat().st_size
+    except OSError:
+        return timeout
+    needed = size / UPLOAD_MIN_RATE_BPS + UPLOAD_TIMEOUT_SLACK_S
+    return max(timeout, min(needed, UPLOAD_MAX_TIMEOUT_S))
+
+
 async def upload_file_async(
     ip_address: str,
     access_code: str,
@@ -868,26 +900,38 @@ async def upload_file_async(
     progress_callback: Callable[[int, int], None] | None = None,
     socket_timeout: float | None = None,
     printer_model: str | None = None,
+    raise_on_timeout: bool = False,
 ) -> bool:
     """Async wrapper for uploading a file with timeout and progress callback.
 
     For A1/A1 Mini printers, automatically tries prot_p first, then falls back
     to prot_c if the upload fails. The working mode is cached for future uploads.
 
+    The time allowed grows with the file (see ``upload_timeout_for``). When it
+    runs out, the worker thread is told to stop and is waited for, so it does
+    not go on sending in the background next to a retry (two or three
+    uploads of the same file then shared a weak link and none finished in
+    time); an upload that did complete meanwhile still counts.
+
     Args:
         ip_address: Printer IP address
         access_code: Printer access code
         local_path: Local file path to upload
         remote_path: Remote path on printer
-        timeout: Overall operation timeout (asyncio)
+        timeout: Minimum time for one attempt (asyncio); large files get more
         progress_callback: Optional callback for progress updates
         socket_timeout: FTP socket timeout for slow connections (e.g., A1 printers)
         printer_model: Printer model for A1-specific workarounds
+        raise_on_timeout: Raise FTPUploadTimeoutError instead of returning False
+            when the time runs out
     """
     loop = asyncio.get_event_loop()
     is_a1 = printer_model in BambuFTPClient.A1_MODELS if printer_model else False
+    budget = upload_timeout_for(local_path, timeout)
+    if budget > timeout:
+        logger.info("FTP upload of %s allowed %.0fs for its size (minimum %.0fs)", remote_path, budget, timeout)
 
-    def _upload(force_prot_c: bool = False) -> bool:
+    def _upload(force_prot_c: bool, callback: Callable[[int, int], None]) -> bool:
         mode_str = "prot_c" if force_prot_c else "prot_p"
         logger.info(
             f"FTP connecting to {ip_address} for upload (model={printer_model}, "
@@ -899,7 +943,7 @@ async def upload_file_async(
         if client.connect():
             logger.info("FTP connected to %s", ip_address)
             try:
-                result = client.upload_file(local_path, remote_path, progress_callback)
+                result = client.upload_file(local_path, remote_path, callback)
                 if result:
                     # Cache the working mode
                     BambuFTPClient.cache_mode(ip_address, mode_str)
@@ -909,31 +953,75 @@ async def upload_file_async(
         logger.warning("FTP connection failed to %s", ip_address)
         return False
 
+    async def _attempt(force_prot_c: bool) -> bool:
+        abort = threading.Event()
+        done = threading.Event()
+        state = {"ok": False, "sent": 0, "total": 0}
+
+        def callback(sent: int, total: int) -> None:
+            state["sent"], state["total"] = sent, total
+            if abort.is_set():
+                raise _UploadAborted(f"gave up after {budget:.0f}s")
+            if progress_callback:
+                progress_callback(sent, total)
+
+        def run() -> bool:
+            try:
+                ok = _upload(force_prot_c, callback)
+                state["ok"] = bool(ok)
+                return ok
+            except Exception:
+                # Stopped on purpose (the partial file is removed on the way out).
+                if abort.is_set():
+                    return False
+                raise
+            finally:
+                done.set()
+
+        try:
+            return await asyncio.wait_for(loop.run_in_executor(None, run), timeout=budget)
+        except TimeoutError:
+            if done.is_set() and not state["ok"]:
+                # The thread itself ended with a TimeoutError (a stalled socket), before the deadline:
+                # an ordinary failure, which may be retried.
+                logger.warning("FTP upload of %s failed: socket timed out", remote_path)
+                return False
+            abort.set()
+            # The thread stops at its next chunk; give it the time a stuck send and the
+            # 226 wait can take, so nothing else talks to the printer while it winds down.
+            grace = 2 * (socket_timeout or 30.0) + 60.0
+            await loop.run_in_executor(None, done.wait, grace)
+            if state["ok"]:
+                logger.info("FTP upload of %s finished just as its time ran out — keeping it", remote_path)
+                return True
+            if not done.is_set():
+                logger.warning("FTP upload thread for %s did not stop within %.0fs", remote_path, grace)
+            message = (
+                f"FTP upload timed out after {budget:.0f}s for {remote_path} "
+                f"({state['sent']}/{state['total']} bytes sent) — link too slow for this file"
+            )
+            logger.warning(message)
+            raise FTPUploadTimeoutError(message) from None
+
     try:
         # Check if we have a cached mode for this printer
         cached_mode = BambuFTPClient._mode_cache.get(ip_address)
-
         if cached_mode:
-            # Use cached mode
-            force_prot_c = cached_mode == "prot_c"
-            return await asyncio.wait_for(loop.run_in_executor(None, lambda: _upload(force_prot_c)), timeout=timeout)
+            return await _attempt(cached_mode == "prot_c")
 
         # No cached mode - try prot_p first
-        result = await asyncio.wait_for(loop.run_in_executor(None, lambda: _upload(False)), timeout=timeout)
-
-        if result:
+        if await _attempt(False):
             return True
 
-        # Upload failed - for A1 models, try prot_c fallback
+        # Upload failed - for A1 models, try prot_c fallback (not after a timeout: that was the link, not the mode)
         if is_a1:
             logger.info("FTP upload failed with prot_p for A1 model, trying prot_c fallback...")
-            result = await asyncio.wait_for(loop.run_in_executor(None, lambda: _upload(True)), timeout=timeout)
-            return result
+            return await _attempt(True)
 
         return False
-
-    except TimeoutError:
-        logger.warning("FTP upload timed out after %ss for %s", timeout, remote_path)
+    except FTPUploadTimeoutError:
+        if raise_on_timeout:
+            raise
         return False
 
 
@@ -1090,6 +1178,9 @@ async def with_ftp_retry(
         Result of the operation, or None if all attempts fail
     """
     last_error = None
+    if operation is upload_file_async:
+        # A slow link that ran out of time would take as long again: fail now.
+        kwargs.setdefault("raise_on_timeout", True)
 
     for attempt in range(max_retries + 1):
         try:
@@ -1102,6 +1193,9 @@ async def with_ftp_retry(
             # Operation returned failure indicator
             if attempt > 0:
                 logger.info("%s attempt %s/%s returned failure", operation_name, attempt + 1, max_retries + 1)
+        except FTPUploadTimeoutError as e:
+            logger.error("%s not retried: %s", operation_name, e)
+            return None
         except Exception as e:
             if non_retry_exceptions and isinstance(e, non_retry_exceptions):
                 raise

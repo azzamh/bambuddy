@@ -1273,3 +1273,165 @@ class TestThreeMFCache:
         assert archive_file.exists(), "archive 3mf must not be deleted by cache cleanup"
         assert library_file.exists(), "library 3mf must not be deleted by cache cleanup"
         assert not temp_file.exists(), "temp file should still be cleaned up"
+
+
+# ---------------------------------------------------------------------------
+# Slow uploads: the time grows with the file, and a timed-out attempt stops
+# ---------------------------------------------------------------------------
+
+
+def _fake_upload_client(monkeypatch, upload):
+    """Swap BambuFTPClient for one whose upload_file is ``upload(local, remote, callback)``."""
+    from backend.app.services import bambu_ftp
+
+    class FakeClient:
+        _mode_cache: dict = {}
+        A1_MODELS = {"A1", "A1 Mini"}
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def connect(self):
+            return True
+
+        def upload_file(self, local_path, remote_path, progress_callback=None):
+            return upload(local_path, remote_path, progress_callback)
+
+        def disconnect(self):
+            pass
+
+        @staticmethod
+        def cache_mode(ip, mode):
+            pass
+
+    monkeypatch.setattr(bambu_ftp, "BambuFTPClient", FakeClient)
+    # tiny test files and limits: no size slack on top of the given timeout
+    monkeypatch.setattr(bambu_ftp, "UPLOAD_TIMEOUT_SLACK_S", 0.0)
+    return FakeClient
+
+
+class TestSlowUpload:
+    """A1 3 on weak WiFi, 2026-12-16: a 61 MB 3MF at ~50 KB/s hit the fixed
+    600 s limit on every attempt, and each timed-out attempt kept sending in
+    the background next to the retry, so none could finish."""
+
+    def test_timeout_grows_with_file_size(self, tmp_path):
+        from backend.app.services import bambu_ftp
+
+        small = tmp_path / "small.3mf"
+        small.write_bytes(b"x" * 1024)
+        assert bambu_ftp.upload_timeout_for(small, 600.0) == 600.0
+
+        big = tmp_path / "big.3mf"
+        with big.open("wb") as f:
+            f.truncate(61_120_427)
+        budget = bambu_ftp.upload_timeout_for(big, 600.0)
+        assert budget == pytest.approx(61_120_427 / bambu_ftp.UPLOAD_MIN_RATE_BPS + bambu_ftp.UPLOAD_TIMEOUT_SLACK_S)
+        assert budget > 1400
+
+        huge = tmp_path / "huge.3mf"
+        with huge.open("wb") as f:
+            f.truncate(2_000_000_000)
+        assert bambu_ftp.upload_timeout_for(huge, 600.0) == bambu_ftp.UPLOAD_MAX_TIMEOUT_S
+
+        assert bambu_ftp.upload_timeout_for(tmp_path / "missing.3mf", 600.0) == 600.0
+
+    @pytest.mark.asyncio
+    async def test_timed_out_upload_stops_sending(self, tmp_path, monkeypatch):
+        local = tmp_path / "slow.3mf"
+        local.write_bytes(b"x" * 10)
+        chunks = {"n": 0, "after_return": 0, "stopped": False}
+        returned = {"done": False}
+
+        def upload(_local, _remote, callback):
+            try:
+                for _ in range(200):
+                    time.sleep(0.02)
+                    chunks["n"] += 1
+                    if returned["done"]:
+                        chunks["after_return"] += 1
+                    callback(chunks["n"], 200)
+                return True
+            except Exception:
+                chunks["stopped"] = True
+                raise
+
+        _fake_upload_client(monkeypatch, upload)
+        result = await upload_file_async(
+            "127.0.0.1", "x", local, "/slow.3mf", timeout=0.2, socket_timeout=1.0, printer_model="X1C"
+        )
+        returned["done"] = True
+        sent_at_return = chunks["n"]
+        time.sleep(0.2)
+
+        assert result is False
+        assert chunks["stopped"] is True, "the worker thread must be told to stop"
+        assert chunks["n"] == sent_at_return, "nothing may be sent after the attempt gave up"
+        assert sent_at_return < 200
+
+    @pytest.mark.asyncio
+    async def test_timeout_is_not_retried(self, tmp_path, monkeypatch):
+        local = tmp_path / "slow.3mf"
+        local.write_bytes(b"x" * 10)
+        attempts = {"n": 0}
+
+        def upload(_local, _remote, callback):
+            attempts["n"] += 1
+            for i in range(200):
+                time.sleep(0.02)
+                callback(i, 200)
+            return True
+
+        _fake_upload_client(monkeypatch, upload)
+        result = await with_ftp_retry(
+            upload_file_async,
+            "127.0.0.1",
+            "x",
+            local,
+            "/slow.3mf",
+            timeout=0.2,
+            socket_timeout=1.0,
+            printer_model="A1",
+            max_retries=3,
+            retry_delay=0.01,
+            operation_name="test slow upload",
+        )
+        assert result is None
+        assert attempts["n"] == 1, "a slow link that ran out of time is not retried (nor tried again as prot_c)"
+
+    @pytest.mark.asyncio
+    async def test_upload_finishing_at_the_deadline_counts(self, tmp_path, monkeypatch):
+        local = tmp_path / "late.3mf"
+        local.write_bytes(b"x" * 10)
+
+        def upload(_local, _remote, _callback):
+            time.sleep(0.4)  # past the 0.1 s limit, without another chunk to stop at
+            return True
+
+        _fake_upload_client(monkeypatch, upload)
+        result = await upload_file_async(
+            "127.0.0.1", "x", local, "/late.3mf", timeout=0.1, socket_timeout=1.0, printer_model="X1C"
+        )
+        assert result is True
+
+    @pytest.mark.asyncio
+    async def test_caller_cancel_still_propagates(self, tmp_path, monkeypatch):
+        """A progress callback that stops the upload (dispatch cancelled) is not swallowed."""
+        local = tmp_path / "c.3mf"
+        local.write_bytes(b"x" * 10)
+
+        class Stop(Exception):
+            pass
+
+        def upload(_local, _remote, callback):
+            callback(1, 2)
+            return True
+
+        def progress(_sent, _total):
+            raise Stop()
+
+        _fake_upload_client(monkeypatch, upload)
+        with pytest.raises(Stop):
+            await upload_file_async(
+                "127.0.0.1", "x", local, "/c.3mf", timeout=5, progress_callback=progress, printer_model="X1C"
+            )
