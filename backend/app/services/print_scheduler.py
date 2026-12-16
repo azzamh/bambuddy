@@ -1939,6 +1939,12 @@ class PrintScheduler:
         # watchdog can recognise "command landed but state hasn't flipped yet"
         # on slow H2D transitions (#1078).
         pre_status = printer_manager.get_status(item.printer_id)
+        if pre_status is not None and not pre_status.connected:
+            # A long FTP upload over weak WiFi can keep the printer silent on MQTT
+            # past STALE_TIMEOUT; the staleness check just above then forces a
+            # reconnect and the print command would fail on a dead socket. The
+            # file is already on the SD card: wait for the reconnect instead.
+            pre_status = await self._wait_for_mqtt(item.printer_id, item.id)
         pre_state = getattr(pre_status, "state", None) if pre_status else None
         pre_subtask_id = getattr(pre_status, "subtask_id", None) if pre_status else None
         pre_gcode_file = getattr(pre_status, "gcode_file", None) if pre_status else None
@@ -2054,6 +2060,20 @@ class PrintScheduler:
             )
 
             await self._power_off_if_needed(db, item)
+
+    @staticmethod
+    async def _wait_for_mqtt(printer_id: int, item_id: int, timeout: float = 20.0):
+        """Wait for a just-dropped MQTT session to come back; returns the fresh status."""
+        deadline = time.monotonic() + timeout
+        status = printer_manager.get_status(printer_id)
+        while status is not None and not status.connected and time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+            status = printer_manager.get_status(printer_id)
+        if status is not None and status.connected:
+            logger.info("Queue item %s: MQTT reconnected to printer %d, sending print command", item_id, printer_id)
+        else:
+            logger.warning("Queue item %s: printer %d still not connected after %.0fs", item_id, printer_id, timeout)
+        return status
 
     @staticmethod
     async def _watchdog_print_start(
