@@ -322,6 +322,18 @@ async def shutdown_all_broadcasters() -> None:
     await asyncio.gather(*(bc.force_shutdown() for bc in bcs), return_exceptions=True)
 
 
+def get_subscriber_count(key: str) -> int:
+    """Return the number of live subscribers attached to ``key``, or 0.
+
+    A stopped broadcaster left in the registry (see ``shutdown_broadcaster``)
+    counts as no subscribers.
+    """
+    bc = _broadcasters.get(key)
+    if bc is None or bc.stopped:
+        return 0
+    return bc.subscriber_count
+
+
 def active_broadcaster_keys() -> list[str]:
     """Snapshot of keys with a live (non-stopped) broadcaster. For diagnostics."""
     return [k for k, bc in _broadcasters.items() if not bc.stopped]
