@@ -16,6 +16,8 @@ The contract these tests pin:
   auth enabled, cloud access on an ownerless legacy key).
 """
 
+from unittest.mock import patch
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -414,3 +416,60 @@ class TestSliceRouteCloudOwnerResolution:
             db=db_session,
         )
         assert owner is None
+
+
+class TestMakerworldUsesOwnerLogin:
+    """/makerworld/* is outside the /cloud/* gate: an API key with cloud access
+    downloads with its owner's Bambu Cloud login; one without it stays anonymous."""
+
+    @staticmethod
+    async def _key(db: AsyncSession, owner: User | None, cloud: bool) -> str:
+        full_key, key_hash, key_prefix = generate_api_key()
+        db.add(
+            APIKey(
+                name="farm",
+                key_hash=key_hash,
+                key_prefix=key_prefix,
+                user_id=owner.id if owner else None,
+                can_access_cloud=cloud,
+                enabled=True,
+            )
+        )
+        await db.commit()
+        return full_key
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    @pytest.mark.parametrize(
+        ("owned", "cloud", "expected"), [(True, True, True), (True, False, False), (False, False, False)]
+    )
+    async def test_status_follows_key(
+        self, async_client: AsyncClient, db_session: AsyncSession, owned: bool, cloud: bool, expected: bool
+    ):
+        await _setup_auth_with_admin(async_client)
+        owner = await _store_admin_cloud_token(db_session, "cloudadmin", "fake-token")
+        key = await self._key(db_session, owner if owned else None, cloud)
+        resp = await async_client.get("/api/v1/makerworld/status", headers={"X-API-Key": key})
+        assert resp.status_code == 200
+        assert resp.json() == {"has_cloud_token": expected, "can_download": expected}
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_import_downloads_with_owner_token(self, async_client: AsyncClient, db_session: AsyncSession):
+        await _setup_auth_with_admin(async_client)
+        owner = await _store_admin_cloud_token(db_session, "cloudadmin", "fake-token")
+        key = await self._key(db_session, owner, True)
+        seen: list[str | None] = []
+
+        class Stop(Exception):
+            pass
+
+        def service(auth_token: str | None = None):
+            seen.append(auth_token)
+            raise Stop
+
+        with patch("backend.app.api.routes.makerworld.MakerWorldService", side_effect=service), pytest.raises(Stop):
+            await async_client.post(
+                "/api/v1/makerworld/import", headers={"X-API-Key": key}, json={"model_id": 1, "profile_id": 2}
+            )
+        assert seen == ["fake-token"]
