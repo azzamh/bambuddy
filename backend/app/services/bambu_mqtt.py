@@ -483,9 +483,11 @@ class BambuMQTTClient:
             if now - self._last_stale_reconnect < self.STALE_RECONNECT_COOLDOWN:
                 return self.state.connected
 
-            logger.warning(
-                f"[{self.serial_number}] Connection stale - no message for {now - self._last_message_time:.1f}s, forcing reconnect"
-            )
+            if self._last_message_time:
+                silence = f"no message for {now - self._last_message_time:.1f}s"
+            else:
+                silence = f"no message ever, {self._seconds_since_connect_without_message() or 0:.1f}s since connect"
+            logger.warning(f"[{self.serial_number}] Connection stale - {silence}, forcing reconnect")
             self._last_stale_reconnect = now
             self.state.connected = False
             if self.on_state_change:
