@@ -297,6 +297,124 @@ class TestGetProfileDownload:
             await svc.get_profile_download(1, "M1")
 
 
+class TestGetInstanceDownload:
+    """The design-service instance endpoint that mints the signed URL since the
+    profile endpoint answers with an empty one (upstream #3447, #3448)."""
+
+    def _make_service(self, status=200, body=None, *, auth_token: str | None = "tok-abc") -> MakerWorldService:
+        svc = MakerWorldService(client=MagicMock(spec=httpx.AsyncClient), auth_token=auth_token)
+        resp = MagicMock()
+        resp.status_code = status
+        resp.json.return_value = body if body is not None else {}
+        svc._client.get = AsyncMock(return_value=resp)
+        return svc
+
+    @pytest.mark.asyncio
+    async def test_requires_auth_token(self):
+        svc = self._make_service(auth_token=None)
+        with pytest.raises(MakerWorldAuthError):
+            await svc.get_instance_download(4028000)
+        svc._client.get.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_sends_bearer_and_type_download(self):
+        svc = self._make_service(200, {"name": "m.3mf", "url": "https://makerworld.bblmw.com/m.3mf"})
+        manifest = await svc.get_instance_download(4028000)
+        call = svc._client.get.call_args
+        assert call.args[0] == "https://api.bambulab.com/v1/design-service/instance/4028000/f3mf"
+        assert call.kwargs["headers"]["Authorization"] == "Bearer tok-abc"
+        assert call.kwargs["params"] == {"type": "download"}
+        assert manifest["name"] == "m.3mf"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "error", "text"),
+        [
+            (401, MakerWorldAuthError, None),
+            (403, MakerWorldForbiddenError, "instance 4028000"),
+            (404, MakerWorldNotFoundError, "instance not found: 4028000"),
+            (500, MakerWorldUnavailableError, "for instance 4028000"),
+        ],
+    )
+    async def test_maps_status(self, status, error, text):
+        with pytest.raises(error, match=text):
+            await self._make_service(status).get_instance_download(4028000)
+
+
+class TestGetDownload:
+    """The link comes from the instance behind the profile, and from the
+    profile endpoint only when that gives none."""
+
+    LINK = {"name": "benchy.3mf", "url": "https://makerworld.bblmw.com/x.3mf?exp=1&key=k"}
+
+    def _service(self, **stubs) -> MakerWorldService:
+        svc = MakerWorldService(client=MagicMock(spec=httpx.AsyncClient), auth_token="tok-abc")
+        for name in ("get_instance_download", "get_profile_download", "get_design_instances"):
+            value = stubs.get(name)
+            setattr(svc, name, value if isinstance(value, AsyncMock) else AsyncMock(return_value=value))
+        return svc
+
+    def _design(self, **overrides):
+        design = {
+            "id": 1400373,
+            "modelId": "US2bb73b106683e5",
+            "instances": [{"id": 1, "profileId": 5}, {"id": 4028000, "profileId": 298919107}],
+        }
+        return {**design, **overrides}
+
+    @pytest.mark.asyncio
+    async def test_the_instance_behind_the_profile_is_asked(self):
+        svc = self._service(get_instance_download=self.LINK)
+        assert await svc.get_download(1400373, self._design(), 298919107) == self.LINK
+        svc.get_instance_download.assert_awaited_once_with(4028000)
+        svc.get_profile_download.assert_not_awaited()
+        svc.get_design_instances.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_instance_is_found_in_the_envelope(self):
+        svc = self._service(
+            get_instance_download=self.LINK,
+            get_design_instances={"hits": [{"id": 7, "profileId": 5}, {"id": 4028000, "profileId": 298919107}]},
+        )
+        await svc.get_download(1400373, self._design(instances=[{"profileId": 298919107}]), 298919107)
+        svc.get_instance_download.assert_awaited_once_with(4028000)
+
+    @pytest.mark.asyncio
+    async def test_no_link_from_the_instance_asks_the_profile(self):
+        svc = self._service(get_instance_download={"url": ""}, get_profile_download=self.LINK)
+        assert await svc.get_download(1400373, self._design(), 298919107) == self.LINK
+        svc.get_profile_download.assert_awaited_once_with(298919107, "US2bb73b106683e5")
+
+    @pytest.mark.asyncio
+    async def test_a_profile_no_instance_lists_asks_the_profile(self):
+        svc = self._service(get_design_instances={"hits": []}, get_profile_download=self.LINK)
+        assert await svc.get_download(1400373, self._design(), 777) == self.LINK
+        svc.get_instance_download.assert_not_awaited()
+        svc.get_profile_download.assert_awaited_once_with(777, "US2bb73b106683e5")
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_from_the_instance_is_not_retried(self):
+        svc = self._service(get_instance_download=AsyncMock(side_effect=MakerWorldForbiddenError("paid model")))
+        with pytest.raises(MakerWorldForbiddenError, match="paid model"):
+            await svc.get_download(1400373, self._design(), 298919107)
+        svc.get_profile_download.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_no_link_from_either_is_unavailable(self):
+        svc = self._service(get_instance_download={"name": "x"}, get_profile_download={"name": "x", "url": ""})
+        with pytest.raises(MakerWorldUnavailableError, match="download URL"):
+            await svc.get_download(1400373, self._design(), 298919107)
+
+    @pytest.mark.asyncio
+    async def test_the_model_id_is_only_needed_for_the_profile(self):
+        design = self._design(modelId=None)
+        assert (
+            await self._service(get_instance_download=self.LINK).get_download(1400373, design, 298919107) == self.LINK
+        )
+        with pytest.raises(MakerWorldUnavailableError, match="modelId"):
+            await self._service(get_instance_download={"url": ""}).get_download(1400373, design, 298919107)
+
+
 class TestDownload3MF:
     """SSRF guard + size cap + streaming behaviour."""
 

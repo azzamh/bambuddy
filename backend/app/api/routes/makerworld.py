@@ -285,25 +285,17 @@ async def import_instance(
     # an API key downloads with its owner's Bambu Cloud login (needs "Allow cloud access")
     service = await _build_service(db, current_user or api_key_owner)
 
-    # YASTL#51's iot-service endpoint needs the *alphanumeric* modelId
-    # (e.g. "US2bb73b106683e5"), not the integer design id from /models/{N}.
-    # Fetch design metadata to resolve it, and — in the same call — pick a
-    # default profileId from the response if the frontend didn't specify one.
+    # The download needs the design metadata: the instance behind the profile,
+    # the alphanumeric modelId for the fallback, and a default profileId if the
+    # frontend didn't specify one.
     try:
         design = await service.get_design(body.model_id)
     except MakerWorldError as exc:
         await service.close()
         raise _map_service_error(exc) from exc
 
-    alphanumeric_model_id = design.get("modelId")
-    if not isinstance(alphanumeric_model_id, str) or not alphanumeric_model_id:
-        await service.close()
-        raise HTTPException(
-            status_code=502,
-            detail="MakerWorld design metadata missing the modelId field",
-        )
-
     profile_id = body.profile_id
+    envelope = None
     if profile_id is None:
         for instance in design.get("instances") or []:
             pid = instance.get("profileId")
@@ -333,12 +325,12 @@ async def import_instance(
     source_url = _canonical_url(body.model_id, profile_id)
 
     try:
-        manifest = await service.get_profile_download(profile_id, alphanumeric_model_id)
+        manifest = await service.get_download(body.model_id, design, profile_id, envelope)
     except MakerWorldError as exc:
         await service.close()
         raise _map_service_error(exc) from exc
 
-    signed_url = manifest.get("url")
+    signed_url = manifest["url"]
     # Basename-strip any path components from the upstream filename so a
     # malicious response (``name: "../../evil.3mf"``) can't persist a suspect
     # string into the library row or the UI. On-disk storage uses a UUID
@@ -353,9 +345,6 @@ async def import_instance(
         suggested_name = os.path.basename(unquote(raw_name.strip())) or f"makerworld-{body.model_id}.3mf"
     else:
         suggested_name = f"makerworld-{body.model_id}.3mf"
-    if not signed_url or not isinstance(signed_url, str):
-        await service.close()
-        raise HTTPException(status_code=502, detail="MakerWorld did not return a download URL")
 
     # Dedupe check upfront so we don't burn bandwidth re-downloading.
     if source_url:

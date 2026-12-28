@@ -32,7 +32,7 @@ def _fake_service(**stubs):
 
 def _default_design(alphanumeric: str = "US2bb73b106683e5", model_id: int = 1400373):
     """Shape the backend needs from ``/design/{id}``: the alphanumeric
-    ``modelId`` field that iot-service requires, plus at least one instance
+    ``modelId`` field the profile fallback requires, plus at least one instance
     so the importer has a ``profile_id`` to fall back on."""
     return {
         "id": model_id,
@@ -250,7 +250,7 @@ class TestImport:
 
         svc = _fake_service(
             get_design=_default_design(),
-            get_profile_download=_default_manifest(),
+            get_download=_default_manifest(),
         )
         svc.download_3mf = AsyncMock()  # must remain uncalled
 
@@ -273,7 +273,7 @@ class TestImport:
         on first import so users don't have to set it up."""
         svc = _fake_service(
             get_design=_default_design(),
-            get_profile_download=_default_manifest(),
+            get_download=_default_manifest(),
             download_3mf=(self._FAKE_3MF_BYTES, "benchy.3mf"),
         )
 
@@ -304,7 +304,7 @@ class TestImport:
 
         svc = _fake_service(
             get_design=_default_design(),
-            get_profile_download=_default_manifest(),
+            get_download=_default_manifest(),
             download_3mf=(self._FAKE_3MF_BYTES, "benchy.3mf"),
         )
 
@@ -322,7 +322,7 @@ class TestImport:
         plates of the same model become two library rows (dedupe is per-plate)."""
         svc = _fake_service(
             get_design=_default_design(),
-            get_profile_download=_default_manifest(),
+            get_download=_default_manifest(),
             download_3mf=(self._FAKE_3MF_BYTES, "benchy.3mf"),
         )
 
@@ -348,7 +348,7 @@ class TestImport:
         braces protection for the human-readable field."""
         svc = _fake_service(
             get_design=_default_design(),
-            get_profile_download={
+            get_download={
                 "name": "../../evil.3mf",
                 "url": "https://makerworld.bblmw.com/makerworld/model/X/Y/f.3mf?exp=1&key=k",
             },
@@ -370,7 +370,7 @@ class TestImport:
         it explicitly (rather than the backend falling back to design defaults)."""
         svc = _fake_service(
             get_design=_default_design(),
-            get_profile_download=_default_manifest(),
+            get_download=_default_manifest(),
             download_3mf=(self._FAKE_3MF_BYTES, "benchy.3mf"),
         )
 
